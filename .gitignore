@@ -1,10 +1,19 @@
+# Local secrets
 .env
 .env.*
 !.env.example
+
+# Python bytecode and caches
+__pycache__/
+*.py[cod]
+
+# Local model checkpoints and weights
+qwen3-1.7b-*/
+*.safetensors
+*.bin
+
+# Local Node/web build artifacts
 node_modules/
+web/
 web/dist/
 web/node_modules/
-
-web/
-
-web/

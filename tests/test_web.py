@@ -80,6 +80,17 @@ class WebStudioSmokeTest(unittest.TestCase):
         ):
             self.assertIn(marker, html)
 
+    def test_web_text_files_do_not_contain_mojibake_markers(self) -> None:
+        markers = ("\u00c2", "\u00c3", "\u00e2", "\u00f0", "\ufffd", chr(0x9d))
+        web_root = ROOT / "web"
+        if not web_root.is_dir():
+            self.skipTest("optional local web/ assets are not present")
+        for path in web_root.iterdir():
+            if path.is_file() and path.suffix.lower() in {".html", ".js", ".css", ".svg"}:
+                text = path.read_text(encoding="utf-8")
+                for marker in markers:
+                    self.assertNotIn(marker, text, f"{path.relative_to(ROOT)} contains mojibake {marker!r}")
+
     def test_reset_and_tool_steps_drive_the_env(self) -> None:
         status, health = _request(self.base + "/api/health")
         self.assertEqual(status, 200)
