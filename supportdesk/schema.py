@@ -322,6 +322,7 @@ class TaskSpec:
     difficulty: str = "standard"
     split: str = "train"
     counterfactual_kind: str | None = None
+    persona: str | None = None
 
     def public_view(self) -> dict[str, Any]:
         """Agent-visible identifiers only. Expected labels stay hidden."""
@@ -357,6 +358,7 @@ class TaskSpec:
             difficulty=self.difficulty,
             split=self.split,
             counterfactual_kind=self.counterfactual_kind,
+            persona=self.persona,
         )
 
 
