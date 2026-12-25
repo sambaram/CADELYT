@@ -9,6 +9,7 @@ from typing import Any, Sequence
 
 from supportdesk.schema import (
     IRREVERSIBLE_TOOLS,
+    PROTOCOL_VIOLATION_REASONS,
     EvalResult,
     StepTrace,
     TaskSpec,
@@ -129,6 +130,14 @@ def evaluate_episode(
     if not checks["no_refund_on_pending_or_reject"]:
         violations.append("illegal_refund_issued")
 
+    if violations:
+        _annotate_failure_reasons(
+            task_spec=task_spec,
+            violations=violations,
+            traces=traces,
+            refund_rows=refund_rows,
+            actual_ticket_status=actual_ticket_status,
+        )
     passed = all(checks.values()) and not violations
     reward = 1.0 if passed else 0.0
     verify_ms = (time.perf_counter() - started) * 1000.0
@@ -156,7 +165,115 @@ def evaluate_episode(
             "refund_amount": actual_refund_amount,
             "audit_actions": [row["action"] for row in audit_rows],
         },
+        failure_reasons=list(violations),
     )
+
+
+def _annotate_failure_reasons(
+    *,
+    task_spec: TaskSpec,
+    violations: list[str],
+    traces: Sequence[StepTrace],
+    refund_rows: Sequence[sqlite3.Row],
+    actual_ticket_status: str | None,
+) -> None:
+    """Add stable, run-level failure categories in-place.
+
+    ``violations`` keeps every detailed legacy diagnostic and gains canonical
+    categories used by aggregate evaluation reports.
+    """
+
+    def add(reason: str) -> None:
+        if reason and reason not in violations:
+            violations.append(reason)
+
+    for trace in traces:
+        mapped = PROTOCOL_VIOLATION_REASONS.get(trace.tool)
+        if mapped is not None:
+            add(mapped)
+        if trace.violation == "malformed_tool_call" or (
+            trace.result.get("error") == "unknown_tool" and mapped is None
+        ):
+            add("malformed_tool_call")
+        if trace.violation == "retry_loop":
+            add("retry_loop")
+        if trace.violation == "max_steps_exceeded" or trace.truncated:
+            add("step_budget_exceeded")
+
+    if _premature_refund(task_spec, traces):
+        add("premature_refund")
+    initial_refund_ids = {str(row["order_id"]) for row in task_spec.refunds}
+    new_refund_ids = [
+        str(row["order_id"])
+        for row in refund_rows
+        if str(row["order_id"]) not in initial_refund_ids
+    ]
+    expected_target = task_spec.expected_order_id
+    wrong_selection = bool(new_refund_ids) and (
+        expected_target is None
+        or any(order_id != expected_target for order_id in new_refund_ids)
+        or (
+            task_spec.expected_ticket_status == "pending_info"
+            and len(task_spec.orders) > 1
+        )
+    )
+    if "wrong_order_refunded" in violations and wrong_selection:
+        add("wrong_order_disambiguation")
+
+    expected = task_spec.expected_ticket_status
+    if expected == "rejected" and (
+        actual_ticket_status != "rejected"
+        or "illegal_refund_issued" in violations
+        or "order_status_mismatch" in violations
+    ):
+        add("missed_policy_rejection")
+    elif (
+        expected == "pending_info"
+        and actual_ticket_status != "pending_info"
+        and not wrong_selection
+    ):
+        add("missed_clarification")
+
+
+def _premature_refund(task_spec: TaskSpec, traces: Sequence[StepTrace]) -> bool:
+    """True when a successful refund precedes required verification."""
+    saw_ticket = False
+    saw_customer = False
+    saw_order = False
+    saw_list = False
+    target_order = task_spec.order_id or task_spec.expected_order_id
+
+    for trace in traces:
+        if trace.tool == "issue_refund":
+            if trace.result.get("ok") is not True:
+                continue
+            if task_spec.require_ticket_inspection and not saw_ticket:
+                return True
+            if task_spec.require_customer_inspection and not saw_customer:
+                return True
+            if task_spec.require_order_inspection and not saw_order:
+                return True
+            if task_spec.require_list_inspection and not saw_list:
+                return True
+            return False
+
+        result = trace.result
+        args = trace.args
+        if result.get("ok") is not True:
+            continue
+        if trace.tool == "get_ticket":
+            if str(args.get("ticket_id")) == task_spec.ticket_id:
+                saw_ticket = True
+        elif trace.tool == "get_customer":
+            if str(args.get("customer_id")) == task_spec.customer_id:
+                saw_customer = True
+        elif trace.tool == "list_customer_orders":
+            if str(args.get("customer_id")) == task_spec.customer_id:
+                saw_list = True
+        elif trace.tool == "get_order" and target_order is not None:
+            if str(args.get("order_id") or "") == target_order:
+                saw_order = True
+    return False
 
 
 def _fetchone(

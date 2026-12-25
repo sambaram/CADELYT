@@ -7,7 +7,7 @@ import sqlite3
 import time
 from typing import Any
 
-from supportdesk.scenarios import DEFAULT_SEED, get_task
+from supportdesk.scenarios import DEFAULT_SEED, SPLITS, get_task
 from supportdesk.schema import (
     ALLOWED_TOOLS,
     DEFAULT_CATEGORY,
@@ -16,6 +16,7 @@ from supportdesk.schema import (
     DEFAULT_SHIPPING_NOTE,
     ORDER_CATEGORIES,
     POLICY_VERSION,
+    PROTOCOL_VIOLATION_REASONS,
     TERMINAL_TICKET_STATUSES,
     TOOL_ARG_KEYS,
     Action,
@@ -83,10 +84,18 @@ CREATE TABLE audit_logs (
 class SupportDeskEnv:
     """Pure simulation engine. No network, no UI, no third-party deps."""
 
-    def __init__(self, seed: int = DEFAULT_SEED, max_steps: int = 8) -> None:
+    def __init__(
+        self,
+        seed: int = DEFAULT_SEED,
+        max_steps: int = 8,
+        split: str = "train",
+    ) -> None:
         if max_steps < 1:
             raise ValueError("max_steps must be >= 1")
+        if split not in SPLITS:
+            raise ValueError(f"unknown split: {split}")
         self.seed = int(seed)
+        self.split = split
         self._max_steps_cap = int(max_steps)
         self.max_steps = int(max_steps)
         self.conn: sqlite3.Connection | None = None
@@ -107,7 +116,7 @@ class SupportDeskEnv:
     def reset(self, task_id: str) -> Observation:
         started = time.perf_counter()
         self._close_conn()
-        self.task = get_task(task_id, self.seed)
+        self.task = get_task(task_id, self.seed, split=self.split)
         self.max_steps = min(self._max_steps_cap, int(self.task.max_steps))
         self.conn = _open_memory_db()
         _load_task(self.conn, self.task)
@@ -173,24 +182,69 @@ class SupportDeskEnv:
         violation: str | None = None
         info: dict[str, Any] = {"tool_result": result, "step_ms": latency_ms}
 
-        if _is_retry_loop(self._recent_actions):
+        protocol_reason = PROTOCOL_VIOLATION_REASONS.get(parsed.tool)
+        if protocol_reason is None and result.get("error") == "unknown_tool":
+            protocol_reason = "malformed_tool_call"
+
+        if protocol_reason is not None:
+            # Protocol violations are terminal immediately: a malformed,
+            # plain-text, or parallel response must not cost more model turns.
+            terminated = True
+            reward = 0.0
+            violation = protocol_reason
+            pending_trace = StepTrace(
+                step=self.step_count,
+                tool=parsed.tool,
+                args=dict(parsed.args),
+                result=result,
+                reward=0.0,
+                terminated=True,
+                truncated=False,
+                latency_ms=latency_ms,
+                violation=violation,
+            )
+            self.eval_result = evaluate_episode(
+                self.conn, self.task, self.traces + [pending_trace]
+            )
+            self.verify_ms = self.eval_result.verify_ms
+            info["eval_result"] = self.eval_result.to_dict()
+            info["verify_ms"] = self.verify_ms
+        elif _is_retry_loop(self._recent_actions):
             terminated = True
             reward = -1.0
             violation = "retry_loop"
+            pending_trace = StepTrace(
+                step=self.step_count,
+                tool=parsed.tool,
+                args=dict(parsed.args),
+                result=result,
+                reward=0.0,
+                terminated=True,
+                truncated=False,
+                latency_ms=latency_ms,
+                violation=violation,
+            )
+            self.eval_result = evaluate_episode(
+                self.conn, self.task, self.traces + [pending_trace]
+            )
+            self.verify_ms = self.eval_result.verify_ms
+            info["eval_result"] = self.eval_result.to_dict()
+            info["verify_ms"] = self.verify_ms
         elif parsed.tool == "reply_and_close" and result.get("ok") is True:
             terminated = True
-            self.eval_result = evaluate_episode(self.conn, self.task, self.traces + [
-                StepTrace(
-                    step=self.step_count,
-                    tool=parsed.tool,
-                    args=dict(parsed.args),
-                    result=result,
-                    reward=0.0,
-                    terminated=True,
-                    truncated=False,
-                    latency_ms=latency_ms,
-                )
-            ])
+            pending_trace = StepTrace(
+                step=self.step_count,
+                tool=parsed.tool,
+                args=dict(parsed.args),
+                result=result,
+                reward=0.0,
+                terminated=True,
+                truncated=False,
+                latency_ms=latency_ms,
+            )
+            self.eval_result = evaluate_episode(
+                self.conn, self.task, self.traces + [pending_trace]
+            )
             self.verify_ms = self.eval_result.verify_ms
             reward = self.eval_result.reward
             if not self.eval_result.passed:
