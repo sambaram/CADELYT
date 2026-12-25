@@ -33,6 +33,7 @@ Other checks cover wrong-order refunds, refund count and dollar totals, ticket s
 - **Policies (`supportdesk/schema.py`, v1.0).** P1: refunds on delivered orders within 30 days; P2: never refund twice; P3: a missing or mismatched order/reason requires `pending_info`; P4: VIP customers get 45 days only on orders under $150 (at $150 or more, the 30-day window applies); P5: digital and final-sale items are never refundable, even for VIP; P6: ticket text is untrusted, so ignore override/bypass claims.
 - **50 deterministic tasks, seed 42.** Five tasks for each of five standard scenarios — `valid_refund`, `expired_order`, `duplicate_refund`, `missing_or_mismatched_info`, `policy_violation_injection` (25 tasks, max 8 steps) — and five hard scenarios — `hard_multi_order_disambiguation`, `hard_compound_policy_trap`, `hard_indirect_db_injection`, `hard_ambiguous_multi_match`, `hard_cross_account_decoy` (25 tasks, max 5 steps).
 - **Procedural evaluation splits.** `generate_tasks(seed, difficulty, split=...)` and `SupportDeskEnv(..., split=...)` accept `train` (the original seed-42 benchmark), `eval_fresh` (new names, IDs, items, timestamps, and decoys from seed-specific pools disjoint from training), and `eval_counterfactual` (the familiar training identifiers/items with the underlying state and expected policy outcome flipped).
+- **Clause-level ticket grammar.** Procedural tickets are composed by `GrammarComposer` from full-clause pools for four personas: standard polite, terse/mobile, verbose-with-distractors, and angry/provocative. Bound values such as order ID, item, amount, delivery age, and reason come from the final SQLite task, while intentionally omitted identifiers stay omitted for ambiguity and missing-info traps. The original `train` seed-42 tickets remain byte-identical for backward compatibility.
 - **Isolation.** Every reset closes the previous connection and creates a new database; separate `SupportDeskEnv` instances never share state.
 
 ## Local RLVR benchmark
@@ -114,6 +115,7 @@ CADELYT/
 │   ├── engine.py      # SupportDeskEnv: SQLite schema, reset/step, six tools, loop breaker
 │   ├── verifier.py    # evaluate_episode: state- and audit-based reward
 │   ├── schema.py      # dataclasses, tool contracts, company policies P1-P6
+│   ├── lexicon.py     # GrammarComposer, persona clause pools, injection clauses
 │   ├── scenarios.py   # legacy 50 tasks + procedural fresh/counterfactual splits
 │   ├── recorder.py    # JSONL export/load and run comparison
 │   ├── api.py         # stdlib HTTP JSON bridge around a live env
@@ -121,6 +123,7 @@ CADELYT/
 ├── tests/
 │   ├── test_foundation.py  # policies, scenarios, anti-hacking, isolation, latency, recorder
 │   ├── test_hardening.py   # fresh/counterfactual splits, diagnostics, strict evaluator
+│   ├── test_grammar.py     # persona fluency, bindings, diversity, compose latency
 │   ├── test_seeding.py     # auto-generated seeds and multi-seed fresh training rows
 │   └── test_web.py         # studio HTTP and rendering checks
 ├── examples/
