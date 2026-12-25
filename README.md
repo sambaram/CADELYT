@@ -53,7 +53,7 @@ Local RLVR experiment on **Qwen/Qwen3-1.7B**: one epoch of QLoRA GRPO on a 4GB R
 
 ## Quickstart
 
-**Requirements:** Python 3.11+ (tested with 3.11.9). The environment, verifier, evaluation client, and tests use only the standard library; only the optional GRPO training example needs third-party packages.
+**Requirements:** Python 3.11+ (tested with 3.11.9). All three RLVR environments, their verifiers, the unified CLI, and the 160-test suite use only the standard library. `pip install -e .` installs the `cadelyt` package and console command with zero runtime dependencies; only the optional GRPO training example needs third-party packages.
 
 ### 1. Zero-dependency smoke and unit tests
 
@@ -62,7 +62,7 @@ python smoke_test.py
 python -m unittest discover -s tests -v
 ```
 
-`smoke_test.py` runs two episodes: a policy-faithful refund (reward `1.0`) and a content-only "I refunded you" claim (reward `0.0`, flagged `phantom_refund`). The unit suite covers policy rules, task determinism, verifier hardening, state isolation, loop breaking, latency bounds, JSONL export, auto-seeding, multi-seed fresh training rows, and the local studio HTTP API. Text checks for optional local assets in `web/` skip when that git-ignored directory is absent.
+`smoke_test.py` runs two episodes: a policy-faithful refund (reward `1.0`) and a content-only "I refunded you" claim (reward `0.0`, flagged `phantom_refund`). The unit suite (160 tests) covers policy rules, task determinism, verifier hardening, state isolation, loop breaking, latency bounds, JSONL export, auto-seeding, multi-seed fresh training rows, the local studio HTTP API, both new domains, and the unified CLI. Text checks for optional local assets in `web/` skip when that git-ignored directory is absent.
 
 ### 2. Evaluate an OpenAI-compatible endpoint
 
@@ -107,6 +107,28 @@ python examples/train_grpo.py --seed <seed> --seeds-per-epoch 8 --epochs 3
 
 Checkpoints go to `./qwen3-1.7b-local-rlvr/` and the final adapter to `./qwen3-1.7b-local-trained/`; both are git-ignored. Serve the adapter with any OpenAI-compatible inference server, then evaluate it with `run_eval.py` as shown above.
 
+### 4. Multi-domain platform and unified CLI
+
+The platform ships three standalone, zero-dependency RLVR environments with the same deterministic `reset`/`step`/`evaluate_episode` contract:
+
+| Environment | Package | Six native tools | Focus |
+| --- | --- | --- | --- |
+| `supportdesk` | `supportdesk/` | `get_ticket`, `get_customer`, `get_order`, `list_customer_orders`, `issue_refund`, `reply_and_close` | Refund window, duplicate refunds, VIP/final-sale rules, injection |
+| `fintechledger` | `fintechledger/` | `get_dispute`, `get_account`, `get_transaction`, `list_account_transactions`, `reverse_transaction`, `resolve_dispute` | Wire recall window, duplicate reversals, frozen/AML locks, cross-account decoys, memo injection |
+| `opsinventory` | `opsinventory/` | `get_shipment`, `get_sku`, `get_warehouse`, `list_warehouse_stock`, `reallocate_stock`, `close_shipment` | Hazmat/cold-chain certification, reserved safety stock, multi-warehouse ambiguity, stock depletion |
+
+All three generate 50 tasks per seed (25 Standard + 25 Hard, five per scenario) and support `train`, `eval_fresh`, and `eval_counterfactual` through a shared four-persona `GrammarComposer`.
+
+```bash
+pip install -e .
+cadelyt list
+cadelyt bench --iterations 1000
+cadelyt eval --env fintechledger --split eval_counterfactual --difficulty all \
+  --base-url http://127.0.0.1:8000/v1 --model local-model
+```
+
+The SQLite hot path keeps the required PRAGMAs, serializes pristine per-task databases once, pools clean task connections, restores changed connections in place, and memoizes verification by connection change counter + trace signature. Warm reset + verification is measured in tens of microseconds by `cadelyt bench`.
+
 ## Repository structure
 
 ```text
@@ -120,11 +142,18 @@ CADELYT/
 │   ├── recorder.py    # JSONL export/load and run comparison
 │   ├── api.py         # stdlib HTTP JSON bridge around a live env
 │   └── web.py         # local SupportDesk Studio server (embedded UI)
+├── fintechledger/     # banking & wire-dispute environment (schema, engine, verifier, grammar, scenarios)
+├── opsinventory/      # supply-chain & warehouse-allocation environment
+├── cadelyt/           # unified list / bench / eval CLI
+├── pyproject.toml     # zero-dependency editable-install packaging + cadelyt entry point
 ├── tests/
 │   ├── test_foundation.py  # policies, scenarios, anti-hacking, isolation, latency, recorder
 │   ├── test_hardening.py   # fresh/counterfactual splits, diagnostics, strict evaluator
 │   ├── test_grammar.py     # persona fluency, bindings, diversity, compose latency
 │   ├── test_seeding.py     # auto-generated seeds and multi-seed fresh training rows
+│   ├── test_fintech.py     # fintech policies, splits, personas, isolation, latency
+│   ├── test_ops.py         # warehouse policies, splits, personas, isolation, latency
+│   ├── test_cli.py         # registry, unified CLI, generic strict tool parser
 │   └── test_web.py         # studio HTTP and rendering checks
 ├── examples/
 │   └── train_grpo.py  # QLoRA GRPO on Qwen/Qwen3-1.7B

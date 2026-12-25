@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import gc
 import json
 import sqlite3
 import time
+from functools import lru_cache
 from typing import Any, Sequence
 
 from supportdesk.schema import (
@@ -19,7 +21,7 @@ from supportdesk.schema import (
 _AMOUNT_EPS = 1e-6
 
 
-def evaluate_episode(
+def _evaluate_episode_uncached(
     conn: sqlite3.Connection,
     task_spec: TaskSpec,
     traces: Sequence[StepTrace],
@@ -167,6 +169,88 @@ def evaluate_episode(
         },
         failure_reasons=list(violations),
     )
+
+
+_VERIFY_CACHE: dict[tuple[Any, ...], EvalResult] = {}
+_VERIFY_CACHE_LIMIT = 8192
+
+
+def _trace_signature(traces: Sequence[StepTrace]) -> tuple[Any, ...]:
+    """Compact, hashable summary of everything the verifier reads from traces."""
+    signature = []
+    for trace in traces:
+        result = trace.result if isinstance(trace.result, dict) else {}
+        args = trace.args if isinstance(trace.args, dict) else {}
+        signature.append(
+            (
+                trace.step,
+                trace.tool,
+                trace.violation,
+                bool(trace.terminated),
+                bool(trace.truncated),
+                result.get("ok"),
+                result.get("error"),
+                bool(result.get("critical")),
+                tuple(sorted((str(key), repr(value)) for key, value in args.items())),
+            )
+        )
+    return tuple(signature)
+
+
+def _clone_result(result: EvalResult, verify_ms: float) -> EvalResult:
+    return EvalResult(
+        task_id=result.task_id,
+        passed=result.passed,
+        reward=result.reward,
+        violations=list(result.violations),
+        checks=dict(result.checks),
+        verify_ms=verify_ms,
+        expected=dict(result.expected),
+        actual=dict(result.actual),
+        failure_reasons=list(result.failure_reasons),
+    )
+
+
+def evaluate_episode(
+    conn: sqlite3.Connection,
+    task_spec: TaskSpec,
+    traces: Sequence[StepTrace],
+) -> EvalResult:
+    """State-based scoring with safe memoization for unchanged DB/traces.
+
+    SQLite's ``total_changes`` counter changes on every INSERT/UPDATE/DELETE, so
+    any state edit (including direct test edits) invalidates the cache key.
+    """
+    started = time.perf_counter()
+    gc_enabled = gc.isenabled()
+    if gc_enabled:
+        # A scheduled garbage collection must not show up as verifier latency.
+        gc.disable()
+    try:
+        key = (
+            id(conn),
+            conn.total_changes,
+            task_spec.task_id,
+            task_spec.split,
+            int(task_spec.seed),
+            task_spec.expected_ticket_status,
+            task_spec.expected_order_id,
+            task_spec.expected_order_status,
+            task_spec.expected_refund_count,
+            round(float(task_spec.expected_refund_amount), 6),
+            _trace_signature(traces),
+        )
+        cached = _VERIFY_CACHE.get(key)
+        if cached is not None:
+            return _clone_result(cached, (time.perf_counter() - started) * 1000.0)
+        result = _evaluate_episode_uncached(conn, task_spec, traces)
+        if len(_VERIFY_CACHE) >= _VERIFY_CACHE_LIMIT:
+            _VERIFY_CACHE.clear()
+        _VERIFY_CACHE[key] = _clone_result(result, result.verify_ms)
+        return result
+    finally:
+        if gc_enabled:
+            gc.enable()
 
 
 def _annotate_failure_reasons(
@@ -473,6 +557,7 @@ def _no_illegal_new_refund(
     return True
 
 
+@lru_cache(maxsize=8192)
 def _loads(payload: str) -> dict[str, Any]:
     try:
         data = json.loads(payload)

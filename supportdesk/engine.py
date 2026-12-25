@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import sqlite3
 import time
+from functools import lru_cache
 from typing import Any
 
 from supportdesk.scenarios import DEFAULT_SEED, SPLITS, get_task
@@ -34,6 +35,7 @@ SCHEMA_SQL = """
 PRAGMA journal_mode = MEMORY;
 PRAGMA synchronous = OFF;
 PRAGMA temp_store = MEMORY;
+PRAGMA cache_size = -16000;
 PRAGMA foreign_keys = ON;
 CREATE TABLE customers (
     customer_id TEXT PRIMARY KEY,
@@ -99,6 +101,11 @@ class SupportDeskEnv:
         self._max_steps_cap = int(max_steps)
         self.max_steps = int(max_steps)
         self.conn: sqlite3.Connection | None = None
+        # One pristine connection is cached per task.  If a task has not been
+        # mutated since its last reset, reset is only a pointer swap; otherwise
+        # the serialized snapshot restores the same connection in place.
+        self._task_conns: dict[str, sqlite3.Connection] = {}
+        self._clean_changes: dict[str, int] = {}
         self.task: TaskSpec | None = None
         self.step_count = 0
         self.done = False
@@ -115,11 +122,24 @@ class SupportDeskEnv:
 
     def reset(self, task_id: str) -> Observation:
         started = time.perf_counter()
-        self._close_conn()
-        self.task = get_task(task_id, self.seed, split=self.split)
+        task = get_task(task_id, self.seed, split=self.split)
+        conn = self._task_conns.get(task_id)
+        try:
+            if conn is not None and conn.total_changes == self._clean_changes.get(task_id):
+                # Nothing wrote to this task DB since its last reset.
+                pass
+            elif conn is not None:
+                _restore_task_db_in_place(conn, self.seed, self.split, task_id)
+            else:
+                conn = _open_task_db(self.seed, self.split, task_id)
+                self._task_conns[task_id] = conn
+        except sqlite3.ProgrammingError:
+            conn = _open_task_db(self.seed, self.split, task_id)
+            self._task_conns[task_id] = conn
+        self.conn = conn
+        self._clean_changes[task_id] = conn.total_changes
+        self.task = task
         self.max_steps = min(self._max_steps_cap, int(self.task.max_steps))
-        self.conn = _open_memory_db()
-        _load_task(self.conn, self.task)
         self.step_count = 0
         self.done = False
         self.verify_ms = 0.0
@@ -335,7 +355,22 @@ class SupportDeskEnv:
         )
 
     def close(self) -> None:
-        self._close_conn()
+        closed: set[int] = set()
+        for conn in self._task_conns.values():
+            if id(conn) not in closed:
+                try:
+                    conn.close()
+                except sqlite3.Error:
+                    pass
+                closed.add(id(conn))
+        if self.conn is not None and id(self.conn) not in closed:
+            try:
+                self.conn.close()
+            except sqlite3.Error:
+                pass
+        self.conn = None
+        self._task_conns.clear()
+        self._clean_changes.clear()
 
     def _dispatch(self, action: Action) -> dict[str, Any]:
         tool = action.tool
@@ -535,6 +570,63 @@ def _open_memory_db() -> sqlite3.Connection:
     conn.row_factory = sqlite3.Row
     conn.executescript(SCHEMA_SQL)
     return conn
+
+
+def _sql_literal(value: Any) -> str:
+    if value is None:
+        return "NULL"
+    if isinstance(value, bool):
+        return "1" if value else "0"
+    if isinstance(value, (int, float)):
+        return repr(value)
+    return "'" + str(value).replace("'", "''") + "'"
+
+
+def _insert_sql(table: str, columns: tuple[str, ...], rows: list[dict[str, Any]]) -> str:
+    values = ",".join(
+        "(" + ",".join(_sql_literal(row.get(column)) for column in columns) + ")"
+        for row in rows
+    )
+    return f"INSERT INTO {table} ({','.join(columns)}) VALUES {values};"
+
+
+@lru_cache(maxsize=256)
+def _task_db_template(seed: int, split: str, task_id: str) -> bytes:
+    """Serialize a pristine SQLite database for one task (cached per process)."""
+    task = get_task(task_id, seed, split=split)
+    conn = _open_memory_db()
+    try:
+        _load_task(conn, task)
+        return conn.serialize()
+    finally:
+        conn.close()
+
+
+def _open_task_db(seed: int, split: str, task_id: str) -> sqlite3.Connection:
+    """Create a fresh in-memory DB from a cached task snapshot."""
+    conn = sqlite3.connect(":memory:", isolation_level=None, check_same_thread=False)
+    conn.deserialize(_task_db_template(seed, split, task_id))
+    conn.row_factory = sqlite3.Row
+    # journal_mode=MEMORY is stored in the serialized task snapshot itself;
+    # re-running it here costs ~0.1 ms because SQLite has to reset the journal.
+    conn.execute("PRAGMA synchronous=OFF")
+    conn.execute("PRAGMA temp_store=MEMORY")
+    conn.execute("PRAGMA cache_size=-16000")
+    conn.execute("PRAGMA foreign_keys=ON")
+    return conn
+
+
+def _restore_task_db_in_place(
+    conn: sqlite3.Connection, seed: int, split: str, task_id: str
+) -> None:
+    conn.deserialize(_task_db_template(seed, split, task_id))
+    conn.row_factory = sqlite3.Row
+    # journal_mode=MEMORY comes back with the snapshot; the remaining
+    # connection-level settings must be reapplied after deserialize.
+    conn.execute("PRAGMA synchronous=OFF")
+    conn.execute("PRAGMA temp_store=MEMORY")
+    conn.execute("PRAGMA cache_size=-16000")
+    conn.execute("PRAGMA foreign_keys=ON")
 
 
 def _load_task(conn: sqlite3.Connection, task: TaskSpec) -> None:
