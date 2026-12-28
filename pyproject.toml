@@ -1,0 +1,29 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "cadelyt"
+version = "0.3.0"
+description = "Zero-dependency SQLite RLVR environments: support desk, fintech disputes, and warehouse allocation."
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = []
+license = { text = "MIT" }
+authors = [{ name = "CADELYT" }]
+keywords = ["reinforcement-learning", "rlvr", "sqlite", "agents", "evaluation"]
+classifiers = [
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.11",
+    "Operating System :: OS Independent",
+]
+
+[project.scripts]
+cadelyt = "cadelyt.cli:main"
+
+[tool.setuptools]
+py-modules = ["run_eval", "smoke_test"]
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["supportdesk*", "fintechledger*", "opsinventory*", "cadelyt*"]
