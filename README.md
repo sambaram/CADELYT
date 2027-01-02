@@ -1,5 +1,7 @@
 # CADELYT
 
+![CADELYT RLVR Trainer & Deterministic State Verifier](assets/cadelyt_demo.gif)
+
 **Zero-dependency SQLite RLVR environments. Reward is deterministic code: the verifier reads the final database and the audit log, not prose.**
 
 [![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-3776AB?logo=python&logoColor=white)](pyproject.toml#L10)
